@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   build:
-    if: "!startsWith(github.event.head_commit.message, '[warp]')"
+    if: "!startsWith(github.event.head_commit.message, '[warp]') && !startsWith(github.event.head_commit.message, '[verify]')"
     runs-on: windows-2022
     timeout-minutes: 45
     defaults:
@@ -87,3 +87,55 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
           path: tmp/test-results/
+
+  verify:
+    if: startsWith(github.event.head_commit.message, '[verify]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Retrieve test package from the pinned build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          run=50980034678
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/$run --jq .head_sha)" = f7eec84f4fc881efe96dc1cdc866c91c0f1baf4d
+          for t in {1..48}; do
+            gh api repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts > data.json
+            id=$(jq -r '.artifacts[] | select(.name=="NR-Nexus-DX12-XeFG-scRGB-x64") | .id' data.json)
+            if test -n "$id"; then break; fi
+            sleep 10
+          done
+          test -n "$id"
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip > bundle.zip
+          expected=$(jq -r '.artifacts[] | select(.name=="NR-Nexus-DX12-XeFG-scRGB-x64") | .digest' data.json)
+          test "$expected" = "sha256:$(sha256sum bundle.zip | cut -d' ' -f1)"
+      - name: Verify ZIP integrity, both x64 DLLs and HDR startup marker
+        run: |
+          python3 - <<'PY'
+          import zipfile,struct,hashlib
+          with zipfile.ZipFile('bundle.zip') as archive:
+              print(archive.namelist())
+              assert archive.testzip() is None
+              assert sorted(x.filename for x in archive.infolist() if not x.is_dir()) == ['NR-Nexus/nexus-temporal.dll','renodx-dlss5.addon64']
+              for name,marker in [('renodx-dlss5.addon64',b'XeFG DX12: scRGB to HDR10 active'),('NR-Nexus/nexus-temporal.dll',b'float4 EncodeHdr10')]:
+                  data=archive.read(name)
+                  pe=struct.unpack_from('<I',data,60)[0]
+                  assert data[:2]==b'MZ' and data[pe:pe+4]==bytes([80,69,0,0])
+                  assert struct.unpack_from('<H',data,pe+4)[0]==0x8664
+                  assert struct.unpack_from('<H',data,pe+22)[0]&0x2000
+                  assert marker in data
+                  print(hashlib.sha256(data).hexdigest(),name)
+          PY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xefg-test-results
+          run-id: 50980273249
+          github-token: ${{ github.token }}
+          path: results
+      - name: Confirm the scRGB pixel readback case ran and passed
+        run: |
+          grep -r -F --include='*.log' 'PASS XeFG scRGB application, HDR10 output, source isolation and resize evidence=WARP+MOCK' results
