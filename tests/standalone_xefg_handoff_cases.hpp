@@ -3284,8 +3284,17 @@ inline int RunScrgbFrontendCase() {
           }, .context = &state}};
   ComPtr<IDXGISwapChain4> frontend;
   void* owner = nullptr;
+  auto invalid = info;
+  invalid.window.color_space = sdr;
+  if (!check(NexusTemporalCreateFrontendDx12(&invalid, &owner, &frontend) == backend::WindowResult::INVALID_INPUT,
+             "FP16 alone does not opt an SDR source into HDR10")) return 1;
+  UINT support = 0;
   if (!check(NexusTemporalCreateFrontendDx12(&info, &owner, &frontend) == backend::WindowResult::READY
                  && app.Format == fp16, "create with a private RGB10A2/PQ description")) return 1;
+  if (!check(frontend->CheckColorSpaceSupport(linear, &support) == S_OK
+                 && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0
+                 && frontend->CheckColorSpaceSupport(pq, &support) == S_OK && support == 0,
+             "expose only scRGB to the game")) return 1;
   const auto paint = [&](std::array<float, 4> pixel, UINT* packed) {
     state.source_ok = state.output_ok = false;
     const bool hdr = state.physical_desc.Format == rgb10;
@@ -3326,6 +3335,8 @@ inline int RunScrgbFrontendCase() {
                  && state.physical_resize.format == rgb10 && state.resized_space == pq
                  && paint({2.f, .5f, .25f, 1.f}, &pixel) && pq_match(534, 447, 382),
              "resize preserves FP16 input and converts extended-range colors into BT.2020/PQ")) return 1;
+  if (!check(paint({-.25f, 1.f, .5f, 1.f}, &pixel) && pq_match(343, 487, 435),
+             "preserve negative scRGB channels until the BT.2020 transform")) return 1;
   if (!check(frontend->ResizeBuffers(0, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0) == S_OK
                  && state.physical_resize.format == DXGI_FORMAT_R8G8B8A8_UNORM && state.resized_space == sdr
                  && paint({1.f, 0.f, 0.f, 1.f}, &pixel) && pixel == 0xff0000ffu, "SDR resize restores BGRA swizzle")) return 1;
