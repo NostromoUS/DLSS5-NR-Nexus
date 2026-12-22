@@ -4348,6 +4348,31 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
       return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Present(sync, flags, receipt);
     }};
 
+// The application normally sets scRGB only after CreateSwapChain returns.
+// XeFG needs its presentation format before then. Use the target display's
+// current mode, not just its HDR capability or the game's FP16 request.
+inline bool XeFGWindowInHdr(const temporal_dxgi::FactoryRequest& request) noexcept {
+  const auto monitor = MonitorFromWindow(request.window, MONITOR_DEFAULTTONEAREST);
+  if (monitor == nullptr || request.factory == nullptr) return false;
+  const auto is_hdr = [](IDXGIOutput* output) {
+    Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+    DXGI_OUTPUT_DESC1 desc{};
+    return SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&output6))) && SUCCEEDED(output6->GetDesc1(&desc))
+        && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  };
+  if (request.restrict_output != nullptr) return is_hdr(request.restrict_output);
+  for (UINT i = 0;; ++i) {
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(request.factory->EnumAdapters(i, &adapter))) return false;
+    for (UINT j = 0;; ++j) {
+      Microsoft::WRL::ComPtr<IDXGIOutput> output;
+      if (FAILED(adapter->EnumOutputs(j, &output))) break;
+      DXGI_OUTPUT_DESC desc{};
+      if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == monitor) return is_hdr(output.Get());
+    }
+  }
+}
+
 inline HRESULT CreateIndependentDxgi(
     const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output, void*) noexcept {
   using namespace temporal_backend;
@@ -4590,8 +4615,12 @@ inline HRESULT CreateIndependentDxgi(
       }
       auto filter = use_video ? video::MakeOutput(queue.Get(), sr::Api::DX12) : nullptr;
       if (direct_video && !filter) return decline(Startup::UNSUPPORTED);
+      const bool scrgb = dlss_mfg && use_xefg && !use_video && fg::input::route.Selected() == fg::input::Source::NEXUS
+          && request->description->Format == DXGI_FORMAT_R16G16B16A16_FLOAT && XeFGWindowInHdr(*request);
+      if (scrgb) window.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
       temporal_dxgi::CreateFrontendDx12 create{
-          .abi_version = filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+          .abi_version = scrgb ? temporal_dxgi::XEFG_SCRGB_FRONTEND_ABI_VERSION
+                               : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
           .window = window, .functions = frontend_functions,
           .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
             try {
@@ -4607,6 +4636,11 @@ inline HRESULT CreateIndependentDxgi(
         create.window.observer_context = filter->Direct();
       }
       result = create_frontend12(&create, &owner, output);
+      if (scrgb && result == WindowResult::READY && *output != nullptr) {
+        GuardHook([] {
+          Log(reshade::log::level::info, "XeFG DX12: scRGB to HDR10 active (FP16 game, RGB10A2 PQ Streamline)");
+        });
+      }
     } else {
       if (!use_vfg && ((guided || direct_video) ? module->create_configured_frontend11 == nullptr
                                                 : module->create_frontend11 == nullptr)) {
