@@ -3210,7 +3210,135 @@ inline bool RunManagedDx11ColdCase(sdk::PacingMode mode) {
   return guides_ready->GetCompletedValue() == 0 && fixture.block_old->GetCompletedValue() == 0;
 }
 
+// The display is mocked so WARP can exercise the real DXGI frontend and PQ
+// shader without requiring a host HDR display, Streamline or Intel's runtime.
+inline int RunScrgbFrontendCase() {
+  constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  constexpr auto rgb10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+  constexpr auto linear = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  const auto check = [](bool passed, const char* message) {
+    if (!passed) std::printf("FAIL XeFG scRGB: %s\n", message);
+    return passed;
+  };
+  struct State : Fixture {
+    bool host_base = true, source_ok = false, output_ok = false;
+    DXGI_COLOR_SPACE_TYPE resized_space = sdr;
+  } state;
+  DXGI_SWAP_CHAIN_DESC1 app{.Width = 32, .Height = 32, .Format = fp16, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
+  auto output = app;
+  output.Format = rgb10;
+  state.simulate_interpolation = true;
+  if (!check(SUCCEEDED(state.InitializeFixture(output)), "initialize WARP")) return 1;
+  state.display_queue = state.application_queue;
+  state.route.select_base = +[](void* context) noexcept { return static_cast<State*>(context)->host_base; };
+  state.proxy.Set(38, +[](cases::Mock::Com* object, DXGI_COLOR_SPACE_TYPE space) -> HRESULT {
+    Fixture::Get(object).physical_color_space = space;
+    return S_OK;
+  });
+  const dxgi::CreateFrontendDx12 info{
+      .abi_version = dxgi::XEFG_SCRGB_FRONTEND_ABI_VERSION,
+      .window = {.queue = state.application_queue.Get(), .factory = state.factory.Get(),
+                 .window = reinterpret_cast<HWND>(&state), .description = &app, .color_space = linear, .observer_context = &state},
+      .functions = {
+          .create = +[](const backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
+            if (window->description->Format != rgb10 || window->color_space != pq) return backend::WindowResult::FAILED;
+            *owner = window->observer_context;
+            *chain = static_cast<State*>(*owner)->proxy.As<IDXGISwapChain4>();
+            (*chain)->AddRef();
+            return backend::WindowResult::READY;
+          },
+          .prepare = +[](void* context, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+            auto& test = *static_cast<State*>(context);
+            test.output_ok = frame->enabled != test.host_base && frame->ui == nullptr
+                && frame->complete_base != nullptr && frame->complete_base == frame->final_color
+                && frame->complete_base->GetDesc().Format == test.physical_desc.Format
+                && frame->color_space == test.physical_color_space;
+            receipt->result = backend::WindowResult::READY;
+            return receipt->result;
+          },
+          .disable = +[](void*) noexcept {}, .observe_present = +[](void*, HRESULT) noexcept {},
+          .begin_resize = +[](void*) noexcept {},
+          .end_resize = +[](void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
+            static_cast<State*>(context)->resized_space = space;
+            return backend::WindowResult::READY;
+          },
+          .query = +[](void*, backend::WindowStatusDx12* status) noexcept { *status = {}; },
+          .destroy = +[](void*) noexcept {}},
+      .callbacks = {
+          .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
+            auto& test = *static_cast<State*>(context);
+            const bool hdr = test.physical_desc.Format == rgb10;
+            const auto expected = hdr ? fp16 : DXGI_FORMAT_B8G8R8A8_UNORM;
+            test.source_ok = source->color_space == (hdr ? linear : sdr)
+                && source->application_color->GetDesc().Format == expected && source->closed_color->GetDesc().Format == expected;
+            if (hdr) {
+              // The source callback must not leak a game-side color or UI into the XeFG handoff.
+              frame->final_color = frame->complete_base = frame->ui = source->closed_color;
+              frame->color_space = source->color_space;
+            }
+            frame->enabled = true;
+            return true;
+          }, .context = &state}};
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  if (!check(NexusTemporalCreateFrontendDx12(&info, &owner, &frontend) == backend::WindowResult::READY
+                 && app.Format == fp16, "create with a private RGB10A2/PQ description")) return 1;
+  const auto paint = [&](std::array<float, 4> pixel, UINT* packed) {
+    state.source_ok = state.output_ok = false;
+    const bool hdr = state.physical_desc.Format == rgb10;
+    const auto space = hdr ? linear : sdr;
+    DXGI_SWAP_CHAIN_DESC1 visible{};
+    ComPtr<ID3D12Resource> target;
+    if (FAILED(frontend->GetDesc1(&visible)) || visible.Format != (hdr ? fp16 : DXGI_FORMAT_B8G8R8A8_UNORM)
+        || FAILED(frontend->SetColorSpace1(space)) || state.physical_color_space != (hdr ? pq : sdr)
+        || FAILED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target)))
+        || target->GetDesc().Format != visible.Format || FAILED(state.app_marker.Begin(state.graphics_device.Get()))) return false;
+    const auto rtv = state.marker_rtv->GetCPUDescriptorHandleForHeapStart();
+    state.graphics_device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+    auto* list = state.app_marker.list.Get();
+    sdk::Transition(list, target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    list->ClearRenderTargetView(rtv, pixel.data(), 0, nullptr);
+    sdk::Transition(list, target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    const auto index = state.presented.load();
+    if (FAILED(state.app_marker.Submit(state.application_queue.Get())) || frontend->Present(0, 0) != S_OK
+        || !state.source_ok || !state.output_ok || state.presented.load() != index + 1
+        || FAILED(state.display_queue->Signal(state.display_progress.Get(), index + 1))
+        || !Await([&] { return state.display_progress->GetCompletedValue() == index + 1; })) return false;
+    if (packed == nullptr) return true;
+    const D3D12_RANGE range{index * Fixture::MARKER_STRIDE, (index + 1) * Fixture::MARKER_STRIDE};
+    void* bytes = nullptr;
+    if (FAILED(state.readback_markers->Map(0, &range, &bytes))) return false;
+    std::memcpy(packed, static_cast<const uint8_t*>(bytes) + range.Begin, sizeof(*packed));
+    const D3D12_RANGE no_writes{};
+    state.readback_markers->Unmap(0, &no_writes);
+    return true;
+  };
+  UINT pixel = 0;
+  const auto pq_match = [&](int red, int green, int blue) {
+    return std::abs(int(pixel & 1023) - red) <= 1 && std::abs(int((pixel >> 10) & 1023) - green) <= 1
+        && std::abs(int((pixel >> 20) & 1023) - blue) <= 1;
+  };
+  if (!check(paint({1.f, 1.f, 1.f, 1.f}, &pixel) && pq_match(497, 497, 497), "scRGB white is 80 nits")) return 1;
+  if (!check(frontend->ResizeBuffers(0, 37, 31, DXGI_FORMAT_UNKNOWN, 0) == S_OK
+                 && state.physical_resize.format == rgb10 && state.resized_space == pq
+                 && paint({2.f, .5f, .25f, 1.f}, &pixel) && pq_match(534, 447, 382),
+             "resize preserves FP16 input and converts extended-range colors into BT.2020/PQ")) return 1;
+  if (!check(frontend->ResizeBuffers(0, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0) == S_OK
+                 && state.physical_resize.format == DXGI_FORMAT_R8G8B8A8_UNORM && state.resized_space == sdr
+                 && paint({1.f, 0.f, 0.f, 1.f}, &pixel) && pixel == 0xff0000ffu, "SDR resize restores BGRA swizzle")) return 1;
+  state.host_base = false;
+  state.simulate_interpolation = false;
+  if (!check(frontend->ResizeBuffers(0, 32, 32, fp16, 0) == S_OK && state.resized_space == pq
+                 && paint({1.f, 1.f, 1.f, 1.f}, nullptr), "XeFG receives PQ and the game keeps scRGB after SDR")) return 1;
+  std::puts("PASS XeFG scRGB application, HDR10 output, source isolation and resize evidence=WARP+MOCK");
+  return 0;
+}
+
 inline int Run() {
+  const int scrgb_frontend = RunScrgbFrontendCase();
   const int gate_retirement = RunFirstGateRetirementCase();
   const int native_admission = RunNativeInitializationAdmissionCase();
   const int native_factory = RunNativeFactoryOwnershipCase();
@@ -3331,7 +3459,7 @@ inline int Run() {
   if (snapshot_saturation_6x == 0) {
     std::puts("PASS staged DX12 6x snapshot FIFO saturation evidence=WARP+MOCK");
   }
-  return (gate_retirement == 0 && native_admission == 0 && native_factory == 0
+  return (scrgb_frontend == 0 && gate_retirement == 0 && native_admission == 0 && native_factory == 0
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && managed_dx11_retry == 0 && legacy_pair == 0
