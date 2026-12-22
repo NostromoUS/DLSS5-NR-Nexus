@@ -424,7 +424,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                                    : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
   }
 
-  bool EncodeHdr10() const noexcept {
+  bool ConvertsScRgb() const noexcept {
     return xefg_scrgb && application_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   }
 
@@ -434,7 +434,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   }
 
   DXGI_COLOR_SPACE_TYPE OutputSpace() const noexcept {
-    return EncodeHdr10() ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : color_space;
+    return ConvertsScRgb() ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : color_space;
   }
 
   bool ResolveVideoSizes(backend::VideoExtent* input, backend::VideoExtent* output) const noexcept {
@@ -458,9 +458,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           || functions.destroy == nullptr || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return;
       application_format = info.window.description->Format;
       xefg_scrgb = info.abi_version == XEFG_SCRGB_FRONTEND_ABI_VERSION;
-      if (xefg_scrgb && (require_nvidia_vfg || !EncodeHdr10() || color_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)) {
-        creation_failure = backend::WindowResult::INVALID_INPUT;
-        return;
+      if (xefg_scrgb) {
+        // Check typed stores before XeFG takes ownership of the game window.
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = DXGI_FORMAT_R10G10B10A2_UNORM};
+        if (require_nvidia_vfg || !ConvertsScRgb() || color_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+            || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
+            || (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0
+            || (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0) {
+          creation_failure = backend::WindowResult::INVALID_INPUT;
+          return;
+        }
       }
       auto physical_description = *info.window.description;
       exclusive = info.window.fullscreen != nullptr && !info.window.fullscreen->Windowed;
@@ -690,7 +697,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // layer cannot describe that output, even at the same resolution.
     // scRGB GUI pixels are already in the image we encode. A separate
     // unconverted layer would disagree with the HDR10 base.
-    if (video != nullptr || EncodeHdr10()) return 0;
+    if (video != nullptr || ConvertsScRgb()) return 0;
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -789,7 +796,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
       // The producer tail need not cover a downstream read of the resolved B.
-      if (video != nullptr && !backend_failed && SUCCEEDED(slot_drain) && slot.reader_fence != nullptr
+      if ((video != nullptr || ConvertsScRgb()) && !backend_failed && SUCCEEDED(slot_drain) && slot.reader_fence != nullptr
           && slot.reader_fence->GetCompletedValue() < slot.reader_value) {
         slot_drain = slot.reader_fence->SetEventOnCompletion(slot.reader_value, nullptr);
       }
@@ -869,7 +876,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     const bool write_bgra = convert && video && video_input == video_output
                             && (application_buffers.front()->GetDesc().Flags & bgra_access) == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (convert) {
-      const bool pq = EncodeHdr10();
+      const bool pq = ConvertsScRgb();
       if (conversion_pipeline == nullptr || conversion_encodes_pq != pq) {
         conversion_pipeline.Reset();
         conversion_root.Reset();
@@ -1419,7 +1426,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         frame.enabled = false;
         ready = false;
       }
-      if (nvidia_vfg_output || video != nullptr || EncodeHdr10()) {
+      if (nvidia_vfg_output || video != nullptr || ConvertsScRgb()) {
         // Source callbacks can supply motion and timing but cannot replace
         // the resolved color or its producer with the original scene.
         frame.complete_base = complete_base;
@@ -1428,7 +1435,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         frame.producer_fence = fence.Get();
         frame.producer_value = slot.value;
         frame.color_space = OutputSpace();
-        if (EncodeHdr10()) frame.ui = nullptr;
+        if (ConvertsScRgb()) frame.ui = nullptr;
       }
       if (nvidia_vfg_output) {
         const bool supported_metadata = hdr_metadata_type == DXGI_HDR_METADATA_TYPE_NONE
@@ -1447,7 +1454,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         if ((flags & DXGI_PRESENT_RESTART) != 0) frame.discontinuity = true;
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
-        if (video != nullptr || EncodeHdr10() || !gui_drawn || vfg_media) {
+        if (video != nullptr || ConvertsScRgb() || !gui_drawn || vfg_media) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source
@@ -1732,8 +1739,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
     std::unique_lock lock(present_mutex);
-    if (EncodeHdr10() && space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) return DXGI_ERROR_UNSUPPORTED;
-    const auto physical_space = EncodeHdr10() ? OutputSpace() : space;
+    if (ConvertsScRgb() && space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) return DXGI_ERROR_UNSUPPORTED;
+    const auto physical_space = ConvertsScRgb() ? OutputSpace() : space;
     const auto apply_color_space = [&] {
       const auto result = xefg_output_change.set_color_space != nullptr
           ? xefg_output_change.set_color_space(window_owner, physical_space) : swapchain->SetColorSpace1(physical_space);
@@ -1969,7 +1976,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override {
     if (xefg_scrgb) {
       std::shared_lock lock(identity_mutex);
-      if (EncodeHdr10()) {
+      if (ConvertsScRgb()) {
         if (flags == nullptr) return E_INVALIDARG;
         if (space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
           *flags = 0;
