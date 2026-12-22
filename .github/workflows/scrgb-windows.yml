@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: "!startsWith(github.event.head_commit.message, '[warp]')"
     runs-on: windows-2022
     timeout-minutes: 45
     defaults:
@@ -43,6 +44,46 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: diagnostics
+          if-no-files-found: ignore
+          retention-days: 3
+          path: tmp/test-results/
+
+  check-xefg:
+    if: startsWith(github.event.head_commit.message, '[warp]')
+    runs-on: windows-2022
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare locked host and XeSS headers
+        run: |
+          ./tools/setup-host.ps1
+          $sdk = (Get-Content host/temporal-lock.json -Raw | ConvertFrom-Json).intel_xess
+          foreach ($file in $sdk.files | Where-Object path -Like 'inc/*') {
+            $target = Join-Path ".local/temporal/$($sdk.directory)" $file.path
+            New-Item -Type Directory -Force (Split-Path $target -Parent) | Out-Null
+            Invoke-WebRequest "$($sdk.raw_url)/$($sdk.commit)/$($file.path)" -OutFile $target
+            if ((Get-FileHash $target).Hash -ne $file.sha256) { throw "Bad header" }
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vars = Join-Path $vs 'VC/Auxiliary/Build/vcvarsall.bat'
+          Push-Location .local/renodx/external/Detours/src
+          & $env:ComSpec /d /c "call `"$vars`" amd64 10.0.26100.0 -vcvars_ver=14.44 >nul && nmake /nologo /A ARCH=X64"
+          Pop-Location
+      - name: Run the XeFG suite on WARP
+        run: |
+          $env:CL = '/DNR_NEXUS_TEST_WARP_ONLY'
+          ./tools/run-tests.ps1 -Suite standalone-xefg -DevControlMode Off -SoftwareOnly -UiPreview None -OutputDirectory tmp/test-results -RetentionMode Standard
+      - name: Save test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xefg-test-results
           if-no-files-found: ignore
           retention-days: 3
           path: tmp/test-results/
