@@ -1,0 +1,48 @@
+name: DX12 scRGB Windows test
+on:
+  push:
+    branches: [ci/dx12-xefg-scrgb]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare locked tools and RenoDX
+        run: |
+          ./tools/setup-build-tools.ps1
+          ./tools/setup-host.ps1
+          ./tools/setup-vulkan-headers.ps1
+      - name: Prepare pinned temporal libraries
+        run: ./tools/setup-temporal.ps1
+      - name: Build Release x64
+        run: ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
+      - name: Upload paired test binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: NR-Nexus-DX12-XeFG-scRGB-x64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/Release/renodx-dlss5.addon64
+            build/Release/NR-Nexus/nexus-temporal.dll
+      - name: Run WARP and mock frame generation tests
+        run: |
+          $env:CL = '/DNR_NEXUS_TEST_WARP_ONLY'
+          ./tools/run-tests.ps1 -Suite standalone-xefg,standalone-vfg -DevControlMode Off -SoftwareOnly -UiPreview None -OutputDirectory tmp/test-results -RetentionMode Standard
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: diagnostics
+          if-no-files-found: ignore
+          retention-days: 3
+          path: tmp/test-results/
